@@ -551,7 +551,7 @@ func (h *nexusHandler) forwardStartOperation(
 		}
 	}
 
-	resp, err := client.StartOperation(ctx, operation, input.Reader, options)
+	resp, err := client.StartOperation(ctx, operation, input.Reader, options, nil)
 	if err != nil {
 		oc.logger.Error("received error from remote cluster for forwarded request", tag.Error(err))
 		oc.metricsHandler = oc.metricsHandler.WithTags(metrics.OutcomeTag("forwarded_request_error"))
@@ -650,7 +650,7 @@ func (h *nexusHandler) forwardCancelOperation(
 		}
 	}
 
-	err = handle.Cancel(ctx, options)
+	err = handle.Cancel(ctx, options, nil)
 	if err != nil {
 		oc.logger.Error("received error from remote cluster for forwarded request", tag.Error(err))
 		oc.metricsHandler = oc.metricsHandler.WithTags(metrics.OutcomeTag("forwarded_request_error"))
