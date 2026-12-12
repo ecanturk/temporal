@@ -46,8 +46,8 @@ var EnabledCallbackKinds = dynamicconfig.NewNamespaceTypedSettingWithConverter(
 var EnableChasmWorkflowOperations = dynamicconfig.NewNamespaceBoolSetting(
 	"nexusoperation.enableChasmWorkflowOperations",
 	true,
-	`Controls whether newly scheduled workflow Nexus Operations are eligible to use the CHASM-based implementation.
-When disabled, new operations use the HSM-based implementation.`,
+	`Feature flag that controls whether the legacy HSM-based implementation (when flag is false; default) or the newer
+CHASM-based implementation of Nexus will be used when scheduling new Nexus Operations.`,
 )
 
 var ChasmWorkflowOperationsRolloutPercent = dynamicconfig.NewNamespaceIntSetting(
