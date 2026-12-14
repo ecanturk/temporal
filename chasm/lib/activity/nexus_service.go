@@ -25,11 +25,13 @@ import (
 // StartActivityExecution completes with the activity's outcome: on success, its result is the activity's first result
 // payload, delivered as-is, so its output is typed as an opaque payload.
 var InternalNexusService = struct {
-	ServiceName            string
-	StartActivityExecution nexus.OperationReference[*activitypb.StartActivityExecutionRequest, *commonpb.Payload]
+	ServiceName                string
+	StartActivityExecution     nexus.OperationReference[*activitypb.StartActivityExecutionRequest, *commonpb.Payload]
+	TerminateActivityExecution nexus.OperationReference[*activitypb.TerminateActivityExecutionRequest, *activitypb.TerminateActivityExecutionResponse]
 }{
-	ServiceName:            activitypb.ActivityService_ServiceDesc.ServiceName,
-	StartActivityExecution: nexus.NewOperationReference[*activitypb.StartActivityExecutionRequest, *commonpb.Payload]("StartActivityExecution"),
+	ServiceName:                activitypb.ActivityService_ServiceDesc.ServiceName,
+	StartActivityExecution:     nexus.NewOperationReference[*activitypb.StartActivityExecutionRequest, *commonpb.Payload]("StartActivityExecution"),
+	TerminateActivityExecution: nexus.NewOperationReference[*activitypb.TerminateActivityExecutionRequest, *activitypb.TerminateActivityExecutionResponse]("TerminateActivityExecution"),
 }
 
 var ErrInternalNexusOperationsDisabled = serviceerror.NewUnimplemented("internal ActivityService Nexus operations are disabled")
@@ -158,6 +160,34 @@ func (o *startActivityExecutionOperation) Start(
 	return &nexus.HandlerStartOperationResultAsync{OperationToken: token}, nil
 }
 
+// terminateActivityExecutionOperation synchronously terminates a standalone activity run. It runs on the history
+// shard that owns the activity. Its success means the termination was accepted; the caller learns that the activity
+// closed from the operation that started it.
+type terminateActivityExecutionOperation struct {
+	nexus.UnimplementedOperation[*activitypb.TerminateActivityExecutionRequest, *activitypb.TerminateActivityExecutionResponse]
+
+	handler *handler
+}
+
+func (o *terminateActivityExecutionOperation) Name() string {
+	return InternalNexusService.TerminateActivityExecution.Name()
+}
+
+func (o *terminateActivityExecutionOperation) Start(
+	ctx context.Context,
+	req *activitypb.TerminateActivityExecutionRequest,
+	_ nexus.StartOperationOptions,
+) (nexus.HandlerStartOperationResult[*activitypb.TerminateActivityExecutionResponse], error) {
+	if !o.handler.config.EnableInternalNexusOperations(req.GetFrontendRequest().GetNamespace()) {
+		return nil, ErrInternalNexusOperationsDisabled
+	}
+	resp, err := o.handler.TerminateActivityExecution(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &nexus.HandlerStartOperationResultSync[*activitypb.TerminateActivityExecutionResponse]{Value: resp}, nil
+}
+
 // validateInternalRequest checks that an internal request targets the caller's namespace, and fills in the namespace
 // fields if they're unset.
 func validateInternalRequest(ctx chasm.NexusOperationProcessorContext, namespaceID *string, namespaceName *string) error {
@@ -262,9 +292,59 @@ func (p startActivityExecutionProcessor) ProcessInput(
 	}, nil
 }
 
+// terminateActivityExecutionProcessor validates TerminateActivityExecution input, with the same validation as
+// WorkflowService.TerminateActivityExecution, and routes the operation to the shard that owns the activity.
+type terminateActivityExecutionProcessor struct {
+	validator startRequestValidator
+}
+
+func (p terminateActivityExecutionProcessor) ProcessInput(
+	ctx chasm.NexusOperationProcessorContext,
+	req *activitypb.TerminateActivityExecutionRequest,
+) (*chasm.NexusOperationProcessorResult, error) {
+	if req.GetFrontendRequest() == nil {
+		return nil, serviceerror.NewInvalidArgument("Request is empty")
+	}
+	config := p.validator.config
+	if err := checkInternalOperationsEnabled(config, ctx.Namespace.Name().String()); err != nil {
+		return nil, err
+	}
+	frontendReq := req.GetFrontendRequest()
+	if err := validateInternalRequest(ctx, &req.NamespaceId, &frontendReq.Namespace); err != nil {
+		return nil, err
+	}
+	// Target a specific run, so a delayed request can't terminate a newer run that reuses the activity ID.
+	if frontendReq.GetRunId() == "" {
+		return nil, serviceerror.NewInvalidArgument("RunId is required")
+	}
+	// The request ID is the operation's, so retries of the operation are deduplicated by the activity.
+	if frontendReq.GetRequestId() != "" && frontendReq.GetRequestId() != ctx.RequestID {
+		return nil, serviceerror.NewInvalidArgument("RequestID should not be set on the request")
+	}
+	frontendReq.RequestId = ctx.RequestID
+	if err := validateAndNormalizeTerminateActivityExecutionRequest(
+		frontendReq,
+		config.MaxIDLengthLimit(),
+		config.BlobSizeLimitError,
+		config.BlobSizeLimitWarn,
+		p.validator.logger,
+	); err != nil {
+		return nil, err
+	}
+	return &chasm.NexusOperationProcessorResult{
+		RoutingKey: chasm.NexusOperationRoutingKeyExecution{
+			NamespaceID: req.GetNamespaceId(),
+			BusinessID:  frontendReq.GetActivityId(),
+		},
+	}, nil
+}
+
 func newInternalNexusService(h *handler) *nexus.Service {
 	svc := nexus.NewService(InternalNexusService.ServiceName)
-	svc.MustRegister(&startActivityExecutionOperation{handler: h})
+	svc.MustRegister(
+		&startActivityExecutionOperation{handler: h},
+		&terminateActivityExecutionOperation{handler: h},
+	)
 	return svc
 }
 
@@ -274,6 +354,13 @@ func newInternalNexusServiceProcessor(validator startRequestValidator) *chasm.Ne
 		InternalNexusService.StartActivityExecution.Name(),
 		chasm.NewRegisterableNexusOperationProcessor(
 			startActivityExecutionProcessor{validator: validator},
+			chasm.WithInternalCallersOnly(),
+		),
+	)
+	sp.MustRegisterOperation(
+		InternalNexusService.TerminateActivityExecution.Name(),
+		chasm.NewRegisterableNexusOperationProcessor(
+			terminateActivityExecutionProcessor{validator: validator},
 			chasm.WithInternalCallersOnly(),
 		),
 	)
