@@ -220,6 +220,41 @@ func TestStartActivityExecutionProcessorTokenLimit(t *testing.T) {
 	}
 }
 
+func TestStartActivityExecutionProcessorForCancellation(t *testing.T) {
+	t.Parallel()
+	cancelCtx := newTestProcessorContext()
+	cancelCtx.ForCancellation = true
+
+	t.Run("routes without start admission", func(t *testing.T) {
+		t.Parallel()
+		// The start would be rejected now: the internal operations are disabled and the start delay is invalid.
+		req := newTestInternalStartRequest()
+		req.FrontendRequest.StartDelay = durationpb.New(-time.Second)
+		processor := startActivityExecutionProcessor{validator: newTestStartRequestValidator(t, false)}
+		res, err := processor.ProcessInput(cancelCtx, req)
+		require.NoError(t, err)
+		require.Equal(t, chasm.NexusOperationRoutingKeyExecution{NamespaceID: "ns-id", BusinessID: defaultActivityID}, res.RoutingKey)
+	})
+
+	t.Run("rejects a request for another namespace", func(t *testing.T) {
+		t.Parallel()
+		req := newTestInternalStartRequest()
+		req.FrontendRequest.Namespace = "other"
+		processor := startActivityExecutionProcessor{validator: newTestStartRequestValidator(t, true)}
+		_, err := processor.ProcessInput(cancelCtx, req)
+		require.ErrorContains(t, err, "does not match namespace in context")
+	})
+
+	t.Run("requires an activity ID", func(t *testing.T) {
+		t.Parallel()
+		req := newTestInternalStartRequest()
+		req.FrontendRequest.ActivityId = ""
+		processor := startActivityExecutionProcessor{validator: newTestStartRequestValidator(t, true)}
+		_, err := processor.ProcessInput(cancelCtx, req)
+		require.ErrorContains(t, err, "ActivityId is required")
+	})
+}
+
 func TestInternalNexusServiceRejectsWorkflowCallers(t *testing.T) {
 	t.Parallel()
 	endpoint := chasm.NewNexusEndpointProcessor()
@@ -514,4 +549,55 @@ func TestTerminateActivityExecutionOperation(t *testing.T) {
 		_, err := terminate.Start(ctx, newRequest(), nexus.StartOperationOptions{})
 		require.ErrorIs(t, err, ErrInternalNexusOperationsDisabled)
 	})
+}
+
+func TestStartActivityExecutionOperationCancel(t *testing.T) {
+	t.Parallel()
+
+	nsEntry := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: "namespace-id", Name: "namespace"}, nil, "active")
+	newOperation := func(t *testing.T, enabled bool) (*startActivityExecutionOperation, context.Context) {
+		h, ctx, _ := newStartTestHandler(t)
+		h.config.EnableInternalNexusOperations = func(string) bool { return enabled }
+		return &startActivityExecutionOperation{handler: h}, chasm.WithNexusOperationNamespace(ctx, nsEntry)
+	}
+	// The unit test engine doesn't assign run IDs, so a valid token can't target a started run here; functional tests
+	// cover canceling a running activity.
+	tokenFor := func(t *testing.T, activityID string) string {
+		token, err := encodeInternalOperationToken(&activitypb.InternalOperationToken{ActivityId: activityID, RunId: "run-id"})
+		require.NoError(t, err)
+		return token
+	}
+
+	t.Run("rejects an invalid token", func(t *testing.T) {
+		t.Parallel()
+		op, ctx := newOperation(t, true)
+		err := op.Cancel(ctx, "not a token", nexus.CancelOperationOptions{})
+		var handlerErr *nexus.HandlerError
+		require.ErrorAs(t, err, &handlerErr)
+		require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	})
+
+	t.Run("a missing run counts as canceled", func(t *testing.T) {
+		t.Parallel()
+		op, ctx := newOperation(t, true)
+		require.NoError(t, op.Cancel(ctx, tokenFor(t, "no-such-activity"), nexus.CancelOperationOptions{}))
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		t.Parallel()
+		op, ctx := newOperation(t, false)
+		err := op.Cancel(ctx, tokenFor(t, "activity-id"), nexus.CancelOperationOptions{})
+		require.ErrorIs(t, err, ErrInternalNexusOperationsDisabled)
+	})
+
+	t.Run("requires the namespace in the context", func(t *testing.T) {
+		t.Parallel()
+		h, ctx, _ := newStartTestHandler(t)
+		h.config.EnableInternalNexusOperations = func(string) bool { return true }
+		op := &startActivityExecutionOperation{handler: h}
+		err := op.Cancel(ctx, tokenFor(t, "activity-id"), nexus.CancelOperationOptions{})
+		require.ErrorContains(t, err, "namespace not set")
+	})
+
 }

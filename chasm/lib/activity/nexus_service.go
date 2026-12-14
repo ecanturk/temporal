@@ -11,6 +11,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	commonnexus "go.temporal.io/server/common/nexus"
@@ -109,7 +110,8 @@ func internalOperationTokenLength(activityID string) (int, error) {
 
 // startActivityExecutionOperation starts a standalone activity. It runs on the history shard that owns the activity.
 // It starts asynchronously once the activity execution is created. The caller's callback is attached to the activity
-// as a completion callback, so the operation completes with the activity's outcome.
+// as a completion callback, so the operation completes with the activity's outcome. Canceling the operation requests
+// cancellation of the activity.
 type startActivityExecutionOperation struct {
 	nexus.UnimplementedOperation[*activitypb.StartActivityExecutionRequest, *commonpb.Payload]
 
@@ -158,6 +160,41 @@ func (o *startActivityExecutionOperation) Start(
 		return nil, serviceerror.NewInternal(err.Error())
 	}
 	return &nexus.HandlerStartOperationResultAsync{OperationToken: token}, nil
+}
+
+// Cancel requests cancellation of the activity run the operation started. The operation completes when the activity
+// closes, through the callback attached when it started.
+func (o *startActivityExecutionOperation) Cancel(ctx context.Context, token string, _ nexus.CancelOperationOptions) error {
+	decoded, err := decodeInternalOperationToken(token)
+	if err != nil {
+		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid operation token: %v", err)
+	}
+	ns, ok := chasm.NexusOperationNamespace(ctx)
+	if !ok {
+		return serviceerror.NewInternal("system Nexus operation namespace not set")
+	}
+	// Disabling the internal operations also disables canceling runs they already started; the activities keep running
+	// until they close on their own or are canceled through the frontend.
+	if !o.handler.config.EnableInternalNexusOperations(ns.Name().String()) {
+		return ErrInternalNexusOperationsDisabled
+	}
+	_, err = o.handler.RequestCancelActivityExecution(ctx, &activitypb.RequestCancelActivityExecutionRequest{
+		NamespaceId: ns.ID().String(),
+		FrontendRequest: &workflowservice.RequestCancelActivityExecutionRequest{
+			Namespace:  ns.Name().String(),
+			ActivityId: decoded.GetActivityId(),
+			// Target the started run, so a delayed cancel can't affect a newer run that reuses the activity ID.
+			RunId: decoded.GetRunId(),
+			// Stable across retries of this cancellation, so the activity deduplicates them.
+			RequestId: "nexus-cancel-" + decoded.GetRunId(),
+			Reason:    "canceled by Nexus operation caller",
+		},
+	})
+	// The run no longer exists, so there is nothing left to cancel.
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return nil
+	}
+	return err
 }
 
 // terminateActivityExecutionOperation synchronously terminates a standalone activity run. It runs on the history
@@ -231,10 +268,27 @@ func (p startActivityExecutionProcessor) ProcessInput(
 	if req.GetFrontendRequest() == nil {
 		return nil, serviceerror.NewInvalidArgument("Request is empty")
 	}
+	frontendReq := req.GetFrontendRequest()
+	if ctx.ForCancellation {
+		// Routing a cancellation of an activity this operation already started: only find its shard. Start admission
+		// doesn't apply, and settings it checks may have changed since the start. The cancel handler checks whether
+		// the internal operations are enabled.
+		if err := validateInternalRequest(ctx, &req.NamespaceId, &frontendReq.Namespace); err != nil {
+			return nil, err
+		}
+		if frontendReq.GetActivityId() == "" {
+			return nil, serviceerror.NewInvalidArgument("ActivityId is required")
+		}
+		return &chasm.NexusOperationProcessorResult{
+			RoutingKey: chasm.NexusOperationRoutingKeyExecution{
+				NamespaceID: req.GetNamespaceId(),
+				BusinessID:  frontendReq.GetActivityId(),
+			},
+		}, nil
+	}
 	if err := checkInternalOperationsEnabled(p.validator.config, ctx.Namespace.Name().String()); err != nil {
 		return nil, err
 	}
-	frontendReq := req.GetFrontendRequest()
 	if err := validateInternalRequest(ctx, &req.NamespaceId, &frontendReq.Namespace); err != nil {
 		return nil, err
 	}
