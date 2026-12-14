@@ -93,3 +93,10 @@ message UpdateActivityExecutionOptionsRequest {
 message UpdateActivityExecutionOptionsResponse {
   temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse frontend_response = 1;
 }
+
+// The operation token of an asynchronous internal ActivityService system Nexus operation. It identifies the activity
+// run the operation started.
+message InternalOperationToken {
+  string activity_id = 1;
+  string run_id = 2;
+}
