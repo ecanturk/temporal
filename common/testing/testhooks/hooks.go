@@ -53,8 +53,3 @@ var (
 	// metadata write succeeds but before the CHASM component commit begins.
 	NamespaceReplicationBeforeLocalCommit = testxhooks.NewKey[func(context.Context) error, namespace.Name]()
 )
-
-const (
-	ScopeNamespace = testxhooks.ScopeValue
-	ScopeGlobal    = testxhooks.ScopeGlobal
-)
